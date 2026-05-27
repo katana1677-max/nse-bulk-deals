@@ -93,6 +93,51 @@ def _fetch_with_retry(session, url, timeout, label):
 
     raise last_exc
 
+def _extract_records(data):
+    """
+    Recursively search a parsed JSON response for the first list of dicts
+    that looks like tabular records.  Handles structures such as:
+      - [{"symbol": ...}, ...]                  → top-level list
+      - {"data": [...]}                          → single "data" key
+      - {"data": {"bulk_deals": [...]}}          → nested dict under "data"
+      - {"records": [...]}                       → "records" key
+      - {"bulk_deals": [...]}                    → any key whose value is a list
+    Returns the list (possibly empty) — never raises.
+    """
+    if isinstance(data, list):
+        # Top-level list — use it directly if it contains dicts
+        if data and isinstance(data[0], dict):
+            return data
+        return data  # return as-is even if empty; caller will log
+
+    if not isinstance(data, dict):
+        return []
+
+    # Priority order: well-known key names first
+    for key in ("data", "records", "bulk_deals", "bulkDeals", "results", "items"):
+        val = data.get(key)
+        if isinstance(val, list):
+            if val and isinstance(val[0], dict):
+                return val
+            if not val:
+                continue  # empty list — keep looking
+        if isinstance(val, dict):
+            # One level deeper (e.g. {"data": {"bulk_deals": [...]}})
+            nested = _extract_records(val)
+            if nested:
+                return nested
+
+    # Fallback: return the first list-of-dicts found among all keys
+    for key, val in data.items():
+        if isinstance(val, list) and val and isinstance(val[0], dict):
+            log("INFO", f"[API] Using fallback key '{key}' for records extraction")
+            return val
+
+    # Last resort: return the dict wrapped in a list so at least one row appears
+    log("WARN", "[API] Could not find a records array — returning raw dict as single row")
+    return [data]
+
+
 def fetch_bulk_deals(trade_date):
     log("INFO", f"Fetching NSE Bulk Deals for {trade_date.strftime('%d-%b-%Y')} ...")
     session = get_nse_session()
@@ -117,14 +162,28 @@ def fetch_bulk_deals(trade_date):
                 data = None
 
             if data is not None:
-                df = pd.DataFrame(data if isinstance(data, list) else data.get("data", []))
+                # ── Debug: log the response structure ────────────────────────
+                if isinstance(data, dict):
+                    log("INFO", f"[API] Response keys: {list(data.keys())}")
+                    log("INFO", f"[API] Response preview (500 chars): {str(data)[:500]!r}")
+                elif isinstance(data, list):
+                    log("INFO", f"[API] Response is a list with {len(data)} items")
+                    log("INFO", f"[API] First item preview: {str(data[0])[:300]!r}" if data else "[API] List is empty")
+                else:
+                    log("INFO", f"[API] Response type: {type(data).__name__} — preview: {str(data)[:300]!r}")
+
+                # ── Extract the records array from the response ───────────────
+                records = _extract_records(data)
+                log("INFO", f"[API] Extracted {len(records)} record(s) from response")
+
+                df = pd.DataFrame(records)
                 if not df.empty:
                     df.columns = [c.strip() for c in df.columns]
                     df.insert(0, "Date", trade_date.strftime("%d-%b-%Y"))
                     log("OK", f"{len(df)} records fetched via JSON API")
                     return df
                 else:
-                    log("WARN", "[API] JSON parsed successfully but DataFrame is empty")
+                    log("WARN", "[API] JSON parsed successfully but DataFrame is empty — check response structure above")
 
     except Exception as e:
         log("WARN", f"[API] All {RETRY_ATTEMPTS} attempts failed: {type(e).__name__}: {e}")
@@ -153,6 +212,15 @@ def fetch_bulk_deals(trade_date):
             else:
                 log("WARN", "[CSV] CSV parsed successfully but DataFrame is empty")
 
+    except requests.exceptions.HTTPError as e:
+        status = getattr(e.response, "status_code", None)
+        if status == 404:
+            log("WARN",
+                f"[CSV] 404 — archive file not yet published for {trade_date.strftime('%d-%b-%Y')} "
+                f"(NSE may not have uploaded it yet, or today is a holiday). "
+                f"URL: {csv_url}")
+        else:
+            log("WARN", f"[CSV] All {RETRY_ATTEMPTS} attempts failed: HTTP {status}: {e}")
     except Exception as e:
         log("WARN", f"[CSV] All {RETRY_ATTEMPTS} attempts failed: {type(e).__name__}: {e}")
 
