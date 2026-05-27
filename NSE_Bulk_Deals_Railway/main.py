@@ -1,9 +1,10 @@
 """
 NSE Bulk Deals — Telegram Bot for Railway.app
 Sends NSE Bulk Deals Excel file to Telegram every weekday at 8:30 PM IST.
+Supports /fetch command for manual on-demand data retrieval.
 """
 
-import os, sys, time, datetime, requests, schedule
+import os, sys, time, datetime, requests, schedule, threading
 import pandas as pd
 from io import StringIO
 from pathlib import Path
@@ -27,6 +28,9 @@ NSE_HEADERS = {
     "Referer": "https://www.nseindia.com/",
 }
 
+RETRY_ATTEMPTS = 3
+RETRY_DELAY    = 2  # seconds between retries
+
 # ── HELPERS ───────────────────────────────────────────────────────────────────
 
 def now_ist():
@@ -35,54 +39,125 @@ def now_ist():
 def today_ist():
     return now_ist().date()
 
+def log(level, msg):
+    """Timestamped log line: [LEVEL HH:MM:SS] msg"""
+    ts = now_ist().strftime("%H:%M:%S")
+    print(f"[{level:<5} {ts}] {msg}", flush=True)
+
 # ── NSE FETCH ─────────────────────────────────────────────────────────────────
 
 def get_nse_session():
     s = requests.Session()
     s.headers.update(NSE_HEADERS)
+    home_url = "https://www.nseindia.com"
     try:
-        s.get("https://www.nseindia.com", timeout=15)
+        log("INFO", f"Initialising NSE session → GET {home_url}")
+        resp = s.get(home_url, timeout=15)
+        log("INFO", f"Session init: HTTP {resp.status_code} ({len(resp.content)} bytes)")
         time.sleep(2)
+    except requests.exceptions.Timeout:
+        log("WARN", f"Session init timed out after 15 s — continuing anyway")
     except Exception as e:
-        print(f"[WARN] Session init: {e}")
+        log("WARN", f"Session init error: {type(e).__name__}: {e}")
     return s
 
+def _fetch_with_retry(session, url, timeout, label):
+    """
+    GET *url* up to RETRY_ATTEMPTS times.
+    Returns the Response on success, raises the last exception on total failure.
+    """
+    last_exc = None
+    for attempt in range(1, RETRY_ATTEMPTS + 1):
+        try:
+            log("INFO", f"[{label}] Attempt {attempt}/{RETRY_ATTEMPTS} → GET {url}")
+            r = session.get(url, timeout=timeout)
+            log("INFO", f"[{label}] HTTP {r.status_code} ({len(r.content)} bytes)")
+            r.raise_for_status()
+            return r
+        except requests.exceptions.Timeout as e:
+            last_exc = e
+            log("WARN", f"[{label}] Attempt {attempt} timed out after {timeout} s")
+        except requests.exceptions.HTTPError as e:
+            last_exc = e
+            log("WARN", f"[{label}] Attempt {attempt} HTTP error: {e} — body preview: {r.text[:200]!r}")
+        except requests.exceptions.ConnectionError as e:
+            last_exc = e
+            log("WARN", f"[{label}] Attempt {attempt} connection error: {e}")
+        except Exception as e:
+            last_exc = e
+            log("WARN", f"[{label}] Attempt {attempt} unexpected error: {type(e).__name__}: {e}")
+
+        if attempt < RETRY_ATTEMPTS:
+            log("INFO", f"[{label}] Waiting {RETRY_DELAY} s before retry...")
+            time.sleep(RETRY_DELAY)
+
+    raise last_exc
+
 def fetch_bulk_deals(trade_date):
-    print(f"[INFO] Fetching NSE Bulk Deals for {trade_date.strftime('%d-%b-%Y')} ...")
+    log("INFO", f"Fetching NSE Bulk Deals for {trade_date.strftime('%d-%b-%Y')} ...")
     session = get_nse_session()
 
-    # Try 1: JSON API
+    # ── Try 1: JSON API ───────────────────────────────────────────────────────
+    api_url = "https://www.nseindia.com/api/snapshot-capital-market-largedeal?index=bulk_deals"
     try:
-        url = "https://www.nseindia.com/api/snapshot-capital-market-largedeal?index=bulk_deals"
-        r = session.get(url, timeout=20)
-        r.raise_for_status()
-        data = r.json()
-        df = pd.DataFrame(data if isinstance(data, list) else data.get("data", []))
-        if not df.empty:
-            df.columns = [c.strip() for c in df.columns]
-            df.insert(0, "Date", trade_date.strftime("%d-%b-%Y"))
-            print(f"[OK]   {len(df)} records via API")
-            return df
-    except Exception as e:
-        print(f"[WARN] API failed: {e}")
+        r = _fetch_with_retry(session, api_url, timeout=20, label="API")
 
-    # Try 2: CSV archive
+        # Validate JSON before parsing
+        content_type = r.headers.get("Content-Type", "")
+        raw = r.text
+        if not raw.strip():
+            log("WARN", "[API] Response body is empty — skipping")
+        elif "application/json" not in content_type and not raw.strip().startswith(("{", "[")):
+            log("WARN", f"[API] Unexpected content-type '{content_type}' — body preview: {raw[:300]!r}")
+        else:
+            try:
+                data = r.json()
+            except ValueError as e:
+                log("WARN", f"[API] JSON decode failed: {e} — body preview: {raw[:300]!r}")
+                data = None
+
+            if data is not None:
+                df = pd.DataFrame(data if isinstance(data, list) else data.get("data", []))
+                if not df.empty:
+                    df.columns = [c.strip() for c in df.columns]
+                    df.insert(0, "Date", trade_date.strftime("%d-%b-%Y"))
+                    log("OK", f"{len(df)} records fetched via JSON API")
+                    return df
+                else:
+                    log("WARN", "[API] JSON parsed successfully but DataFrame is empty")
+
+    except Exception as e:
+        log("WARN", f"[API] All {RETRY_ATTEMPTS} attempts failed: {type(e).__name__}: {e}")
+
+    # ── Try 2: CSV archive ────────────────────────────────────────────────────
+    date_str = trade_date.strftime("%d%m%Y")
+    csv_url  = f"https://archives.nseindia.com/archives/equities/bhavcopy/bulk{date_str}.csv"
     try:
-        date_str = trade_date.strftime("%d%m%Y")
-        csv_url = f"https://archives.nseindia.com/archives/equities/bhavcopy/bulk{date_str}.csv"
-        r = session.get(csv_url, timeout=20)
-        r.raise_for_status()
-        df = pd.read_csv(StringIO(r.text))
-        df.columns = [c.strip() for c in df.columns]
-        df.insert(0, "Date", trade_date.strftime("%d-%b-%Y"))
-        print(f"[OK]   {len(df)} records via CSV")
-        return df
-    except Exception as e:
-        print(f"[WARN] CSV failed: {e}")
+        r = _fetch_with_retry(session, csv_url, timeout=20, label="CSV")
 
+        raw = r.text
+        if not raw.strip():
+            log("WARN", "[CSV] Response body is empty — skipping")
+        else:
+            try:
+                df = pd.read_csv(StringIO(raw))
+            except Exception as e:
+                log("WARN", f"[CSV] CSV parse failed: {e} — body preview: {raw[:300]!r}")
+                df = pd.DataFrame()
+
+            if not df.empty:
+                df.columns = [c.strip() for c in df.columns]
+                df.insert(0, "Date", trade_date.strftime("%d-%b-%Y"))
+                log("OK", f"{len(df)} records fetched via CSV archive")
+                return df
+            else:
+                log("WARN", "[CSV] CSV parsed successfully but DataFrame is empty")
+
+    except Exception as e:
+        log("WARN", f"[CSV] All {RETRY_ATTEMPTS} attempts failed: {type(e).__name__}: {e}")
+
+    log("WARN", "Both API and CSV sources returned no usable data")
     return None
-
-# ── EXCEL ─────────────────────────────────────────────────────────────────────
 
 def write_excel(df, trade_date):
     sheet_name = trade_date.strftime("%d-%b-%Y")
@@ -135,64 +210,79 @@ def write_excel(df, trade_date):
 
     wb.move_sheet("All Data", offset=-wb.sheetnames.index("All Data"))
     wb.save(EXCEL_FILE)
-    print(f"[OK]   Excel saved → {EXCEL_FILE}")
+    log("OK", f"Excel saved → {EXCEL_FILE}")
 
 # ── TELEGRAM ──────────────────────────────────────────────────────────────────
 
-def tg_send(text):
+def tg_send(text, chat_id=None):
+    target = chat_id or CHAT_ID
     try:
         r = requests.post(
             f"{TELEGRAM_API}/sendMessage",
-            json={"chat_id": CHAT_ID, "text": text, "parse_mode": "HTML"},
+            json={"chat_id": target, "text": text, "parse_mode": "HTML"},
             timeout=15
         )
-        print(f"[TG]   Message sent: {r.status_code}")
+        log("INFO", f"Message sent to {target}: HTTP {r.status_code}")
     except Exception as e:
-        print(f"[WARN] Message failed: {e}")
+        log("WARN", f"Message to {target} failed: {type(e).__name__}: {e}")
 
-def tg_send_file(filepath, caption):
+def tg_send_file(filepath, caption, chat_id=None):
+    target = chat_id or CHAT_ID
     try:
         with open(filepath, "rb") as f:
             r = requests.post(
                 f"{TELEGRAM_API}/sendDocument",
-                data={"chat_id": CHAT_ID, "caption": caption, "parse_mode": "HTML"},
+                data={"chat_id": target, "caption": caption, "parse_mode": "HTML"},
                 files={"document": (filepath.name, f,
                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
                 timeout=60
             )
-        print(f"[TG]   File sent: {r.status_code}")
+        log("INFO", f"File sent to {target}: HTTP {r.status_code}")
     except Exception as e:
-        print(f"[ERROR] Send file failed: {e}")
+        log("ERROR", f"Send file to {target} failed: {type(e).__name__}: {e}")
 
 # ── MAIN JOB ──────────────────────────────────────────────────────────────────
 
-def run_job():
+def run_job(triggered_by_chat_id=None):
+    """
+    Fetch NSE bulk deals and send the Excel file to Telegram.
+
+    triggered_by_chat_id: if set, send progress/result messages to that chat
+                          in addition to the default CHAT_ID.
+    """
     today = today_ist()
     now   = now_ist().strftime("%d-%b-%Y %H:%M IST")
 
-    # Skip weekends
-    if today.weekday() >= 5:
-        print(f"[SKIP] {today.strftime('%A')} — NSE closed.")
+    # Skip weekends — but only for the scheduled run, not manual /fetch
+    if triggered_by_chat_id is None and today.weekday() >= 5:
+        log("SKIP", f"{today.strftime('%A')} — NSE closed, skipping scheduled run")
         return
 
-    print(f"\n{'='*50}")
-    print(f"  JOB STARTED: {now}")
-    print(f"{'='*50}")
+    log("INFO", f"\n{'='*50}")
+    log("INFO", f"JOB STARTED: {now}" + (" (manual /fetch)" if triggered_by_chat_id else " (scheduled)"))
+    log("INFO", f"{'='*50}")
 
-    tg_send(
-        f"⏳ <b>NSE Bulk Deals</b>\n"
-        f"Fetching data for <b>{today.strftime('%d-%b-%Y')}</b>...\n"
-        f"Please wait a moment 🔄"
-    )
+    notify_chats = list({CHAT_ID, str(triggered_by_chat_id)} if triggered_by_chat_id else {CHAT_ID})
+
+    for cid in notify_chats:
+        tg_send(
+            f"⏳ <b>NSE Bulk Deals</b>\n"
+            f"Fetching data for <b>{today.strftime('%d-%b-%Y')}</b>...\n"
+            f"Please wait a moment 🔄",
+            chat_id=cid
+        )
 
     df = fetch_bulk_deals(today)
 
     if df is None or df.empty:
-        tg_send(
-            f"⚠️ <b>NSE Bulk Deals — {today.strftime('%d-%b-%Y')}</b>\n"
-            f"No data available today.\n"
-            f"Market may be a holiday or data not yet published."
-        )
+        for cid in notify_chats:
+            tg_send(
+                f"⚠️ <b>NSE Bulk Deals — {today.strftime('%d-%b-%Y')}</b>\n"
+                f"No data available.\n"
+                f"Both the JSON API and CSV archive returned empty results.\n"
+                f"Check server logs for detailed error information.",
+                chat_id=cid
+            )
         return
 
     write_excel(df, today)
@@ -204,41 +294,78 @@ def run_job():
         f"🕗 Sent at: {now_ist().strftime('%I:%M %p IST')}\n\n"
         f"<i>Open Excel → All Data tab for full history</i>"
     )
-    tg_send_file(EXCEL_FILE, caption)
-    print(f"[DONE] Job complete: {now_ist().strftime('%H:%M IST')}\n")
+    for cid in notify_chats:
+        tg_send_file(EXCEL_FILE, caption, chat_id=cid)
 
-# ── SCHEDULER ─────────────────────────────────────────────────────────────────
+    log("INFO", f"Job complete: {now_ist().strftime('%H:%M IST')}\n")
 
-def main():
-    print("=" * 50)
-    print("  NSE Bulk Deals — Telegram Bot")
-    print("  Timezone : Asia/Kolkata (IST)")
-    print("  Schedule : Every weekday at 8:30 PM IST")
-    print("=" * 50)
+# ── /fetch COMMAND HANDLER ────────────────────────────────────────────────────
 
-    tg_send(
-        "🤖 <b>NSE Bulk Deals Bot is LIVE!</b>\n\n"
-        "✅ Running on Railway cloud server\n"
-        "📅 Sends Excel every <b>weekday at 8:30 PM IST</b>\n"
-        "📊 Includes today's deals + full history\n\n"
-        "No action needed — sit back and relax! 🎉"
-    )
+# Tracks the last Telegram update_id we processed so we don't replay old ones
+_last_update_id = None
 
-    # Schedule at 20:30 IST — Railway runs UTC, so we check IST time manually
-    schedule.every(1).minutes.do(check_and_run)
-
-    print(f"[INFO] Bot running. Current IST: {now_ist().strftime('%d-%b-%Y %H:%M')}")
+def poll_commands():
+    """
+    Long-poll the Telegram getUpdates endpoint and handle /fetch commands.
+    Runs in a background daemon thread.
+    """
+    global _last_update_id
+    log("INFO", "Command listener started — polling for /fetch commands")
 
     while True:
-        schedule.run_pending()
-        time.sleep(30)
+        try:
+            params = {"timeout": 30, "allowed_updates": ["message"]}
+            if _last_update_id is not None:
+                params["offset"] = _last_update_id + 1
+
+            resp = requests.get(
+                f"{TELEGRAM_API}/getUpdates",
+                params=params,
+                timeout=40
+            )
+            if not resp.ok:
+                log("WARN", f"getUpdates HTTP {resp.status_code} — retrying in 5 s")
+                time.sleep(5)
+                continue
+
+            updates = resp.json().get("result", [])
+            for update in updates:
+                _last_update_id = update["update_id"]
+                message = update.get("message", {})
+                text    = message.get("text", "").strip()
+                chat_id = str(message.get("chat", {}).get("id", ""))
+
+                if text.startswith("/fetch"):
+                    log("INFO", f"/fetch command received from chat_id={chat_id}")
+                    tg_send(
+                        f"🔍 <b>Manual fetch triggered</b>\n"
+                        f"Starting NSE data download for "
+                        f"<b>{today_ist().strftime('%d-%b-%Y')}</b>...\n"
+                        f"Results will appear shortly ⏳",
+                        chat_id=chat_id
+                    )
+                    # Run in a separate thread so the poll loop stays responsive
+                    threading.Thread(
+                        target=run_job,
+                        kwargs={"triggered_by_chat_id": chat_id},
+                        daemon=True
+                    ).start()
+
+        except requests.exceptions.Timeout:
+            # Normal for long-poll — just loop again immediately
+            pass
+        except Exception as e:
+            log("WARN", f"Command poll error: {type(e).__name__}: {e} — retrying in 5 s")
+            time.sleep(5)
+
+# ── SCHEDULER ─────────────────────────────────────────────────────────────────
 
 # Track if job already ran today
 _last_ran_date = None
 
 def check_and_run():
     global _last_ran_date
-    now = now_ist()
+    now   = now_ist()
     today = now.date()
 
     # Fire between 20:30 and 20:32 IST (2-min window)
@@ -247,7 +374,37 @@ def check_and_run():
             _last_ran_date = today
             run_job()
     else:
-        print(f"[TICK] IST: {now.strftime('%H:%M')} — waiting for 20:30...")
+        log("TICK", f"IST {now.strftime('%H:%M')} — waiting for 20:30...")
+
+def main():
+    log("INFO", "=" * 50)
+    log("INFO", "NSE Bulk Deals — Telegram Bot")
+    log("INFO", "Timezone : Asia/Kolkata (IST)")
+    log("INFO", "Schedule : Every weekday at 8:30 PM IST")
+    log("INFO", "Commands : /fetch — trigger immediate data download")
+    log("INFO", "=" * 50)
+
+    tg_send(
+        "🤖 <b>NSE Bulk Deals Bot is LIVE!</b>\n\n"
+        "✅ Running on Railway cloud server\n"
+        "📅 Sends Excel every <b>weekday at 8:30 PM IST</b>\n"
+        "📊 Includes today's deals + full history\n"
+        "🔍 Send <b>/fetch</b> anytime to trigger an immediate download\n\n"
+        "No action needed — sit back and relax! 🎉"
+    )
+
+    # Start the /fetch command listener in a background thread
+    cmd_thread = threading.Thread(target=poll_commands, daemon=True)
+    cmd_thread.start()
+
+    # Schedule at 20:30 IST — Railway runs UTC, so we check IST time manually
+    schedule.every(1).minutes.do(check_and_run)
+
+    log("INFO", f"Bot running. Current IST: {now_ist().strftime('%d-%b-%Y %H:%M')}")
+
+    while True:
+        schedule.run_pending()
+        time.sleep(30)
 
 if __name__ == "__main__":
     main()
